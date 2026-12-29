@@ -106,10 +106,13 @@ fn parse_address(raw: &str) -> Result<(Address, String, u16), String> {
 
 fn parse_args() -> Result<Option<Config>, String> {
     let args: Vec<String> = env::args().collect();
-    let program = args.first().map(String::as_str).unwrap_or("rust-mc-bot");
+    let program = args
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "rust-mc-bot".to_owned());
 
     if args.len() < 3 {
-        print_usage(program);
+        print_usage(&program);
         return Ok(None);
     }
 
@@ -130,7 +133,7 @@ fn parse_args() -> Result<Option<Config>, String> {
                     .map_err(|_| format!("invalid protocol version: {}", value))?;
             }
             "--help" | "-h" => {
-                print_usage(program);
+                print_usage(&program);
                 return Ok(None);
             }
             _ => positional.push(arg),
@@ -138,7 +141,7 @@ fn parse_args() -> Result<Option<Config>, String> {
     }
 
     if positional.len() < 2 {
-        print_usage(program);
+        print_usage(&program);
         return Ok(None);
     }
 
