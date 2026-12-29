@@ -30,10 +30,10 @@ The binary is written to `target/release/rust-mc-bot`.
 Examples:
 
 ```bash
-# Spawn 500 offline-mode bots on local server
+# Spawn 500 offline-mode bots on local server (no rate limit by default)
 ./target/release/rust-mc-bot 127.0.0.1:25565 500
 
-# Slow join rate (e.g. 1 bot every 4 seconds) for servers with connection-throttle
+# Optional: limit join rate (e.g. 1 bot every 4 seconds)
 ./target/release/rust-mc-bot 127.0.0.1:25565 10 1 --rate 0.25
 
 # Ping server status only with protocol override

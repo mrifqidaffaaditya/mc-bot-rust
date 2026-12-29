@@ -23,7 +23,6 @@ use crate::states::{login, play, status};
 #[cfg(unix)]
 use {mio::net::UnixStream, std::path::PathBuf};
 
-const DEFAULT_JOIN_RATE_PER_SEC: f64 = 100.0;
 const SHOULD_MOVE: bool = true;
 const ACTION_TICK_INTERVAL: u32 = 4;
 const MESSAGES: &[&str] = &["This is a chat message!", "Wow", "Server = on?"];
@@ -39,7 +38,7 @@ struct Config {
     count: u32,
     threads: u32,
     protocol_version: u32,
-    join_rate: f64,
+    join_rate: Option<f64>,
     status_only: bool,
 }
 
@@ -119,7 +118,7 @@ fn parse_args() -> Result<Option<Config>, String> {
 
     let mut positional = Vec::new();
     let mut protocol_version = protocol::DEFAULT_PROTOCOL_VERSION;
-    let mut join_rate = DEFAULT_JOIN_RATE_PER_SEC;
+    let mut join_rate: Option<f64> = None;
     let mut status_only = false;
 
     let mut iter = args.into_iter().skip(1);
@@ -138,11 +137,12 @@ fn parse_args() -> Result<Option<Config>, String> {
                 let value = iter
                     .next()
                     .ok_or_else(|| "missing value for --rate".to_owned())?;
-                join_rate = value
+                let parsed = value
                     .parse::<f64>()
                     .ok()
                     .filter(|v| v.is_finite() && *v > 0.0)
                     .ok_or_else(|| format!("invalid join rate (must be > 0): {}", value))?;
+                join_rate = Some(parsed);
             }
             "--help" | "-h" => {
                 print_usage(&program);
@@ -197,10 +197,16 @@ fn main() -> io::Result<()> {
         return Ok(());
     }
 
-    println!(
-        "starting {} bot(s) across {} thread(s) (protocol {}, rate {:.2} bots/s)",
-        config.count, config.threads, config.protocol_version, config.join_rate
-    );
+    match config.join_rate {
+        Some(rate) => println!(
+            "starting {} bot(s) across {} thread(s) (protocol {}, rate {:.2} bots/s)",
+            config.count, config.threads, config.protocol_version, rate
+        ),
+        None => println!(
+            "starting {} bot(s) across {} thread(s) (protocol {}, unlimited rate)",
+            config.count, config.threads, config.protocol_version
+        ),
+    }
 
     let count_per_thread = config.count / config.threads;
     let mut remainder = config.count % config.threads;
@@ -296,9 +302,11 @@ fn start_bots(thread_idx: u32, count: u32, name_offset: u32, cfg: Config) {
     let mut events = Events::with_capacity((count as usize).saturating_mul(4).max(16));
     let mut bots: HashMap<Token, Bot> = HashMap::with_capacity(count as usize);
 
-    let per_thread_interval = Duration::from_secs_f64(cfg.threads as f64 / cfg.join_rate);
-    let mut next_spawn =
-        Instant::now() + per_thread_interval.mul_f64(thread_idx as f64 / cfg.threads as f64);
+    let per_thread_interval = cfg
+        .join_rate
+        .map(|rate| Duration::from_secs_f64(cfg.threads as f64 / rate));
+    let mut next_spawn = per_thread_interval
+        .map(|interval| Instant::now() + interval.mul_f64(thread_idx as f64 / cfg.threads as f64));
     let mut spawned = 0u32;
 
     let mut packet_buf = Buf::with_capacity(4096);
@@ -314,10 +322,10 @@ fn start_bots(thread_idx: u32, count: u32, name_offset: u32, cfg: Config) {
     loop {
         let tick_start = Instant::now();
 
-        if spawned < count && tick_start >= next_spawn {
+        if spawned < count && next_spawn.map_or(true, |t| tick_start >= t) {
             let registry = poll.registry();
 
-            while spawned < count && tick_start >= next_spawn {
+            while spawned < count && next_spawn.map_or(true, |t| tick_start >= t) {
                 let id = spawned;
                 let token = Token(id as usize);
                 let name = format!("Bot_{}", name_offset + id);
@@ -327,7 +335,10 @@ fn start_bots(thread_idx: u32, count: u32, name_offset: u32, cfg: Config) {
                     Err(err) => {
                         eprintln!("{} failed to connect: {}", name, err);
                         spawned += 1;
-                        next_spawn += per_thread_interval;
+                        if let (Some(next), Some(interval)) = (&mut next_spawn, per_thread_interval)
+                        {
+                            *next += interval;
+                        }
                         continue;
                     }
                 };
@@ -364,7 +375,9 @@ fn start_bots(thread_idx: u32, count: u32, name_offset: u32, cfg: Config) {
                 }
 
                 spawned += 1;
-                next_spawn += per_thread_interval;
+                if let (Some(next), Some(interval)) = (&mut next_spawn, per_thread_interval) {
+                    *next += interval;
+                }
             }
         }
 
