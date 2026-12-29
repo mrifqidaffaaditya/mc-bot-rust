@@ -23,7 +23,7 @@ use crate::states::{login, play, status};
 #[cfg(unix)]
 use {mio::net::UnixStream, std::path::PathBuf};
 
-const AVG_JOINS_PER_TICK: f64 = 5.0;
+const DEFAULT_JOIN_RATE_PER_SEC: f64 = 100.0;
 const SHOULD_MOVE: bool = true;
 const ACTION_TICK_INTERVAL: u32 = 4;
 const MESSAGES: &[&str] = &["This is a chat message!", "Wow", "Server = on?"];
@@ -39,21 +39,22 @@ struct Config {
     count: u32,
     threads: u32,
     protocol_version: u32,
+    join_rate: f64,
     status_only: bool,
 }
 
 fn print_usage(program: &str) {
     #[cfg(unix)]
     println!(
-        "usage: {} <ip:port or unix:///path> <count> [threads] [--protocol <ver>] [--status]",
+        "usage: {} <ip:port or unix:///path> <count> [threads] [--protocol <ver>] [--rate <bots/s>] [--status]",
         program
     );
     #[cfg(not(unix))]
     println!(
-        "usage: {} <ip:port> <count> [threads] [--protocol <ver>] [--status]",
+        "usage: {} <ip:port> <count> [threads] [--protocol <ver>] [--rate <bots/s>] [--status]",
         program
     );
-    println!("example: {} 127.0.0.1:25565 500", program);
+    println!("example: {} 127.0.0.1:25565 500 --rate 10", program);
     println!(
         "example: {} 127.0.0.1:25565 1 --status --protocol {}",
         program,
@@ -118,6 +119,7 @@ fn parse_args() -> Result<Option<Config>, String> {
 
     let mut positional = Vec::new();
     let mut protocol_version = protocol::DEFAULT_PROTOCOL_VERSION;
+    let mut join_rate = DEFAULT_JOIN_RATE_PER_SEC;
     let mut status_only = false;
 
     let mut iter = args.into_iter().skip(1);
@@ -131,6 +133,16 @@ fn parse_args() -> Result<Option<Config>, String> {
                 protocol_version = value
                     .parse::<u32>()
                     .map_err(|_| format!("invalid protocol version: {}", value))?;
+            }
+            "--rate" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --rate".to_owned())?;
+                join_rate = value
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .ok_or_else(|| format!("invalid join rate (must be > 0): {}", value))?;
             }
             "--help" | "-h" => {
                 print_usage(&program);
@@ -166,6 +178,7 @@ fn parse_args() -> Result<Option<Config>, String> {
         count: if status_only { 1 } else { count },
         threads: if status_only { 1 } else { threads },
         protocol_version,
+        join_rate,
         status_only,
     }))
 }
@@ -185,8 +198,8 @@ fn main() -> io::Result<()> {
     }
 
     println!(
-        "starting {} bot(s) across {} thread(s) (protocol {})",
-        config.count, config.threads, config.protocol_version
+        "starting {} bot(s) across {} thread(s) (protocol {}, rate {:.2} bots/s)",
+        config.count, config.threads, config.protocol_version, config.join_rate
     );
 
     let count_per_thread = config.count / config.threads;
@@ -194,7 +207,7 @@ fn main() -> io::Result<()> {
     let mut name_offset = 0u32;
 
     let mut handles = Vec::with_capacity(config.threads as usize);
-    for _ in 0..config.threads {
+    for thread_idx in 0..config.threads {
         let mut thread_count = count_per_thread;
         if remainder > 0 {
             remainder -= 1;
@@ -207,7 +220,7 @@ fn main() -> io::Result<()> {
         let cfg = config.clone();
         let offset = name_offset;
         handles.push(thread::spawn(move || {
-            start_bots(thread_count, offset, cfg);
+            start_bots(thread_idx, thread_count, offset, cfg);
         }));
         name_offset += thread_count;
     }
@@ -278,13 +291,14 @@ fn start_bot(bot: &mut Bot, compression: &mut Compression, cfg: &Config) {
     }
 }
 
-fn start_bots(count: u32, name_offset: u32, cfg: Config) {
+fn start_bots(thread_idx: u32, count: u32, name_offset: u32, cfg: Config) {
     let mut poll = Poll::new().expect("failed to create poll instance");
     let mut events = Events::with_capacity((count as usize).saturating_mul(4).max(16));
     let mut bots: HashMap<Token, Bot> = HashMap::with_capacity(count as usize);
 
-    let bots_per_tick = AVG_JOINS_PER_TICK / cfg.threads as f64;
-    let mut join_budget = 0.0;
+    let per_thread_interval = Duration::from_secs_f64(cfg.threads as f64 / cfg.join_rate);
+    let mut next_spawn =
+        Instant::now() + per_thread_interval.mul_f64(thread_idx as f64 / cfg.threads as f64);
     let mut spawned = 0u32;
 
     let mut packet_buf = Buf::with_capacity(4096);
@@ -300,12 +314,10 @@ fn start_bots(count: u32, name_offset: u32, cfg: Config) {
     loop {
         let tick_start = Instant::now();
 
-        if spawned < count {
-            join_budget += bots_per_tick;
-            let to_spawn = (join_budget.floor() as u32).min(count - spawned);
+        if spawned < count && tick_start >= next_spawn {
             let registry = poll.registry();
 
-            for _ in 0..to_spawn {
+            while spawned < count && tick_start >= next_spawn {
                 let id = spawned;
                 let token = Token(id as usize);
                 let name = format!("Bot_{}", name_offset + id);
@@ -315,7 +327,7 @@ fn start_bots(count: u32, name_offset: u32, cfg: Config) {
                     Err(err) => {
                         eprintln!("{} failed to connect: {}", name, err);
                         spawned += 1;
-                        join_budget -= 1.0;
+                        next_spawn += per_thread_interval;
                         continue;
                     }
                 };
@@ -352,7 +364,7 @@ fn start_bots(count: u32, name_offset: u32, cfg: Config) {
                 }
 
                 spawned += 1;
-                join_budget -= 1.0;
+                next_spawn += per_thread_interval;
             }
         }
 

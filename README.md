@@ -24,7 +24,7 @@ The binary is written to `target/release/rust-mc-bot`.
 ## Usage
 
 ```bash
-./target/release/rust-mc-bot <ip:port or unix:///path> <count> [threads] [--protocol <ver>] [--status]
+./target/release/rust-mc-bot <ip:port or unix:///path> <count> [threads] [--protocol <ver>] [--rate <bots/s>] [--status]
 ```
 
 Examples:
@@ -32,6 +32,9 @@ Examples:
 ```bash
 # Spawn 500 offline-mode bots on local server
 ./target/release/rust-mc-bot 127.0.0.1:25565 500
+
+# Slow join rate (e.g. 1 bot every 4 seconds) for servers with connection-throttle
+./target/release/rust-mc-bot 127.0.0.1:25565 10 1 --rate 0.25
 
 # Ping server status only with protocol override
 ./target/release/rust-mc-bot 127.0.0.1:25565 1 --status --protocol 772
